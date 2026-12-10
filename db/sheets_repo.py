@@ -309,4 +309,266 @@ class BiremeSheetsRepo:
             "created_at": now_iso,
         }
         if emp_headers:
-            emp_ws.
+            emp_ws.append_row([emp_map.get(h, "") for h in emp_headers], value_input_option="USER_ENTERED")
+        else:
+            emp_ws.append_row(list(emp_map.values()), value_input_option="USER_ENTERED")
+
+        self._log_audit(
+            actor_user_id, "CREATE_EMPLOYEE", "employees", emp_id,
+            {}, {"full_name": emp_data["full_name"], "role": role_norm}, "Enrolled employee (test mode)"
+        )
+        return {"user_id": user_id, "employee_id": emp_id, "temp_code": "N/A (TEST MODE)"}
+
+    def get_leave_balance(self, employee_id: str, as_of: Optional[date] = None) -> float:
+        as_of = as_of or date.today()
+        emp = next((e for e in self.list_employees(include_inactive=True) if e.get("employee_id") == employee_id), None)
+        if not emp:
+            return 0.0
+        start = _parse_iso_date(emp.get("start_date"))
+        if as_of < start:
+            months_elapsed = 0
+        else:
+            months_elapsed = (as_of.year - start.year) * 12 + (as_of.month - start.month)
+            if start.day == 1:
+                months_elapsed += 1
+        accrued = round(months_elapsed * 1.25, 2)
+        adj = sum(
+            float(r.get("amount") or 0) for r in self._safe_records("leave_ledger")
+            if r.get("employee_id") == employee_id and str(r.get("leave_type", "")).lower() == "annual"
+        )
+        return round(accrued + adj, 2)
+
+    def get_rest_day_balance(self, employee_id: str, as_of: Optional[date] = None) -> int:
+        as_of = as_of or date.today()
+        emp = next((e for e in self.list_employees(include_inactive=True) if e.get("employee_id") == employee_id), None)
+        if not emp:
+            return 0
+        start = _parse_iso_date(emp.get("start_date"))
+        if as_of < start:
+            sundays = 0
+        else:
+            days_until_sunday = (6 - start.weekday()) % 7
+            first_sunday = start + timedelta(days=days_until_sunday)
+            sundays = ((as_of - first_sunday).days // 7) + 1 if first_sunday <= as_of else 0
+        adj = sum(
+            int(float(r.get("amount") or 0)) for r in self._safe_records("rest_day_ledger")
+            if r.get("employee_id") == employee_id
+        )
+        return max(0, sundays + adj)
+
+    def submit_leave_request(
+        self, actor_user_id: str, employee_id: str, leave_type: str,
+        start_date: str, end_date: str, days: float, attachment_url: str = ""
+    ) -> str:
+        req_id = f"LVE-{uuid.uuid4().hex[:6].upper()}"
+        ws = self._ws("leave_requests")
+        headers = [h.strip() for h in ws.row_values(1)]
+        emp = next((e for e in self.list_employees(include_inactive=True) if e.get("employee_id") == employee_id), {})
+        row_map = {
+            "request_id": req_id,
+            "leave_id": req_id,
+            "employee_id": employee_id,
+            "employee_name": emp.get("full_name", ""),
+            "leave_type": leave_type,
+            "start_date": start_date,
+            "end_date": end_date,
+            "days": float(days),
+            "days_requested": float(days),
+            "attachment_url": attachment_url,
+            "reason": attachment_url,
+            "status": "pending",
+            "decided_by": "",
+            "approved_by": "",
+            "decided_at": "",
+            "approved_at": "",
+            "created_at": self._now_iso(),
+        }
+        ws.append_row([row_map.get(h, "") for h in headers], value_input_option="USER_ENTERED")
+        self._log_audit(actor_user_id, "SUBMIT_LEAVE", "leave_requests", req_id, {}, {"days": days, "type": leave_type}, "Leave request created")
+        return req_id
+
+    def decide_leave_request(self, actor_user_id: str, request_id: str, decision: str) -> None:
+        ws = self._ws("leave_requests")
+        headers = [h.strip() for h in ws.row_values(1)]
+        records = ws.get_all_records()
+        for idx, req in enumerate(records, start=2):
+            rid = req.get("request_id") or req.get("leave_id")
+            if rid == request_id:
+                for col_name, val in [
+                    ("status", decision),
+                    ("decided_by", actor_user_id),
+                    ("approved_by", actor_user_id),
+                    ("decided_at", self._now_iso()),
+                    ("approved_at", self._now_iso()),
+                ]:
+                    if col_name in headers:
+                        ws.update_cell(idx, headers.index(col_name) + 1, val)
+                if decision == "approved" and str(req.get("leave_type", "")).lower() == "annual":
+                    days_val = float(req.get("days") or req.get("days_requested") or 0)
+                    if self._has_ws("leave_ledger"):
+                        self._ws("leave_ledger").append_row([
+                            f"LLG-{uuid.uuid4().hex[:6].upper()}",
+                            req["employee_id"], date.today().isoformat(), "annual",
+                            -days_val, f"Approved leave {request_id}", actor_user_id
+                        ], value_input_option="USER_ENTERED")
+                self._log_audit(actor_user_id, f"LEAVE_{decision.upper()}", "leave_requests", request_id, {}, {"status": decision}, "Leave decision recorded")
+                return
+
+    def submit_rest_day_request(self, actor_user_id: str, employee_id: str, start_date: str, end_date: str, days: int) -> str:
+        bal = self.get_rest_day_balance(employee_id)
+        if days <= 0 or bal - days < 0:
+            raise ValueError(f"Rest days cannot go negative. Current balance: {bal}, requested: {days}.")
+        req_id = f"RST-{uuid.uuid4().hex[:6].upper()}"
+        ws = self._ws("rest_day_requests")
+        headers = [h.strip() for h in ws.row_values(1)]
+        emp = next((e for e in self.list_employees(include_inactive=True) if e.get("employee_id") == employee_id), {})
+        row_map = {
+            "request_id": req_id,
+            "rest_id": req_id,
+            "employee_id": employee_id,
+            "employee_name": emp.get("full_name", ""),
+            "start_date": start_date,
+            "rest_date": start_date,
+            "end_date": end_date,
+            "days": int(days),
+            "days_taken": int(days),
+            "status": "pending",
+            "notes": "",
+            "decided_by": "",
+            "recorded_by": actor_user_id,
+            "decided_at": "",
+            "created_at": self._now_iso(),
+        }
+        ws.append_row([row_map.get(h, "") for h in headers], value_input_option="USER_ENTERED")
+        self._log_audit(actor_user_id, "SUBMIT_REST_DAYS", "rest_day_requests", req_id, {}, {"days": days}, "Rest day request submitted")
+        return req_id
+
+    def decide_rest_day_request(self, actor_user_id: str, request_id: str, decision: str) -> None:
+        ws = self._ws("rest_day_requests")
+        headers = [h.strip() for h in ws.row_values(1)]
+        for idx, req in enumerate(ws.get_all_records(), start=2):
+            rid = req.get("request_id") or req.get("rest_id")
+            if rid == request_id:
+                days = int(float(req.get("days") or req.get("days_taken") or 0))
+                if decision == "approved":
+                    bal = self.get_rest_day_balance(req["employee_id"])
+                    if bal - days < 0:
+                        raise ValueError(f"Insufficient rest days ({bal}) for {days} requested.")
+                    if self._has_ws("rest_day_ledger"):
+                        self._ws("rest_day_ledger").append_row([
+                            f"RLG-{uuid.uuid4().hex[:6].upper()}",
+                            req["employee_id"], date.today().isoformat(), -days,
+                            f"Approved rest days {request_id}", actor_user_id
+                        ], value_input_option="USER_ENTERED")
+                for col_name, val in [
+                    ("status", decision),
+                    ("decided_by", actor_user_id),
+                    ("decided_at", self._now_iso()),
+                ]:
+                    if col_name in headers:
+                        ws.update_cell(idx, headers.index(col_name) + 1, val)
+                self._log_audit(actor_user_id, f"REST_{decision.upper()}", "rest_day_requests", request_id, {}, {"status": decision}, "Rest day decision recorded")
+                return
+
+    def adjust_rest_days(self, actor_user_id: str, employee_id: str, delta: int, reason: str) -> int:
+        current_bal = self.get_rest_day_balance(employee_id)
+        if current_bal + int(delta) < 0:
+            raise ValueError(f"Rest day balance cannot go below 0 (current: {current_bal}, adjustment: {delta}).")
+        self._ws("rest_day_ledger").append_row([
+            f"RLG-{uuid.uuid4().hex[:6].upper()}",
+            employee_id, date.today().isoformat(), int(delta), reason, actor_user_id
+        ], value_input_option="USER_ENTERED")
+        new_bal = self.get_rest_day_balance(employee_id)
+        self._log_audit(actor_user_id, "ADJUST_REST_DAYS", "rest_day_ledger", employee_id, {"before": current_bal}, {"after": new_bal}, reason)
+        return new_bal
+
+    @staticmethod
+    def calculate_payroll_totals(fields: Dict[str, float]) -> Dict[str, float]:
+        payslip_gross = round(
+            float(fields.get("basic_salary", 0))
+            + float(fields.get("leave_days_pay", 0))
+            + float(fields.get("other_earning", 0))
+            + float(fields.get("amount_per_km", 0))
+            + float(fields.get("fuel_incentives", 0))
+            + float(fields.get("incentive", 0)),
+            2,
+        )
+        total_deductions = round(
+            float(fields.get("trip_allowance_bal", 0))
+            + float(fields.get("advance", 0))
+            + float(fields.get("paye", 0)),
+            2,
+        )
+        payslip_net = round(payslip_gross - total_deductions, 2)
+        return {
+            "payslip_gross": payslip_gross,
+            "total_deductions": total_deductions,
+            "payslip_net": payslip_net,
+            "food_allowance": round(float(fields.get("food_allowance", 0)), 2),
+            "mobile_allowance": round(float(fields.get("mobile_allowance", 0)), 2),
+        }
+
+    def upsert_payroll_item(self, actor_user_id: str, employee_id: str, month: str, fields: Dict[str, float]) -> Dict[str, Any]:
+        totals = self.calculate_payroll_totals(fields)
+        ws = self._ws("payroll_items")
+        headers = [h.strip() for h in ws.row_values(1)]
+        now_iso = self._now_iso()
+        emp = next((e for e in self.list_employees(include_inactive=True) if e.get("employee_id") == employee_id), {})
+
+        existing_records = ws.get_all_records()
+        existing_id = ""
+        existing_row_idx = None
+        for idx, item in enumerate(existing_records, start=2):
+            item_period = item.get("month") or item.get("pay_period")
+            if item.get("employee_id") == employee_id and item_period == month:
+                existing_id = item.get("payroll_id", "")
+                existing_row_idx = idx
+                break
+
+        payroll_id = existing_id or f"PAY-{month.replace('-', '')}-{uuid.uuid4().hex[:4].upper()}"
+        data_map = {
+            "payroll_id": payroll_id,
+            "employee_id": employee_id,
+            "employee_name": emp.get("full_name", ""),
+            "month": month,
+            "pay_period": month,
+            "payment_date": date.today().isoformat(),
+            "basic_salary": float(fields.get("basic_salary", 0)),
+            "leave_days_pay": float(fields.get("leave_days_pay", 0)),
+            "other_earning": float(fields.get("other_earning", 0)),
+            "amount_per_km": float(fields.get("amount_per_km", 0)),
+            "fuel_incentives": float(fields.get("fuel_incentives", 0)),
+            "incentive": float(fields.get("incentive", 0)),
+            "overtime_pay": float(fields.get("leave_days_pay", 0)),
+            "trip_bonus": float(fields.get("amount_per_km", 0)) + float(fields.get("fuel_incentives", 0)) + float(fields.get("incentive", 0)),
+            "other_taxable_earnings": float(fields.get("other_earning", 0)),
+            "mobile_allowance": totals["mobile_allowance"],
+            "mobile_allowance_internal": totals["mobile_allowance"],
+            "food_allowance": totals["food_allowance"],
+            "food_allowance_internal": totals["food_allowance"],
+            "trip_allowance_bal": float(fields.get("trip_allowance_bal", 0)),
+            "advance": float(fields.get("advance", 0)),
+            "other_deductions": float(fields.get("trip_allowance_bal", 0)) + float(fields.get("advance", 0)),
+            "paye": float(fields.get("paye", 0)),
+            "paye_tax": float(fields.get("paye", 0)),
+            "payslip_gross": totals["payslip_gross"],
+            "payslip_deductions": totals["total_deductions"],
+            "total_deductions": totals["total_deductions"],
+            "payslip_net": totals["payslip_net"],
+            "total_cash_disbursed": round(totals["payslip_net"] + totals["food_allowance"] + totals["mobile_allowance"], 2),
+            "whatsapp_sent": "NO",
+            "created_by": actor_user_id,
+            "updated_at": now_iso,
+            "created_at": now_iso,
+        }
+
+        row_values = [data_map.get(h, "") for h in headers]
+        if existing_row_idx is not None:
+            end_col = gspread.utils.rowcol_to_a1(existing_row_idx, len(headers))
+            ws.update(f"A{existing_row_idx}:{end_col}", [row_values], value_input_option="USER_ENTERED")
+            self._log_audit(actor_user_id, "UPDATE_PAYROLL", "payroll_items", payroll_id, {}, data_map, f"Updated {month}")
+        else:
+            ws.append_row(row_values, value_input_option="USER_ENTERED")
+            self._log_audit(actor_user_id, "CREATE_PAYROLL", "payroll_items", payroll_id, {}, data_map, f"Created {month}")
+
+        return {**data_map, **dict(zip(headers, row_values))}

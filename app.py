@@ -12,6 +12,16 @@ def get_repo() -> BiremeSheetsRepo:
     return BiremeSheetsRepo()
 
 
+def _safe_records(repo: BiremeSheetsRepo, *tab_names: str) -> list[dict]:
+    """Read records from the first matching worksheet name without crashing if empty."""
+    for name in tab_names:
+        try:
+            return repo._ws(name).get_all_records()
+        except Exception:
+            continue
+    return []
+
+
 def main():
     st.title("BIREME HR")
 
@@ -21,57 +31,61 @@ def main():
         st.error(f"Configuration error: {exc}")
         st.stop()
 
-    if "user" not in st.session_state:
-        st.session_state.user = None
+    # Load users from sheet (fallback to default test accounts if sheet is empty)
+    sheet_users = _safe_records(repo, "users")
+    active_users = [
+        u for u in sheet_users
+        if str(u.get("is_active", "TRUE")).strip().upper() != "FALSE"
+    ]
+    if not active_users:
+        active_users = [
+            {"user_id": "USR-001", "mobile_number": "26777802828", "role": "super_admin", "full_name": "Ramzi (Super Admin)"},
+            {"user_id": "USR-002", "mobile_number": "26771000002", "role": "admin", "full_name": "HR Admin"},
+            {"user_id": "USR-003", "mobile_number": "26774615100", "role": "employee", "full_name": "Kabo Modise"},
+        ]
 
-    # Login Screen
-    if st.session_state.user is None:
-        st.subheader("Sign In")
-        with st.form("login_form"):
-            mobile = st.text_input("Mobile Number (Username)", placeholder="26771000001")
-            password = st.text_input("Password", type="password")
-            submitted = st.form_submit_button("Login")
-        if submitted:
-            try:
-                user = repo.authenticate(mobile, password)
-                st.session_state.user = user
-                st.rerun()
-            except Exception as exc:
-                st.error(str(exc))
-            
-                
-        if st.button("Initialize & Seed Database (Run Once)"):
-            repo.initialize_and_seed()
-            st.success("Database initialized and seeded! Log in now.")
-        return    
-        
+    # Sidebar Role & Account Switcher (Passwordless Testing Mode)
+    with st.sidebar:
+        st.subheader("Test Mode (No Password)")
+        role_choice = st.selectbox(
+            "Switch Role",
+            ["super_admin", "admin", "employee"],
+            format_func=lambda r: r.replace("_", " ").title(),
+        )
 
-    user = st.session_state.user
+        matching_users = [
+            u for u in active_users
+            if str(u.get("role", "")).strip().lower() == role_choice
+        ]
+
+        if matching_users:
+            labels = [
+                f"{u.get('full_name') or 'User'} ({u.get('mobile_number', '')})"
+                for u in matching_users
+            ]
+            selected_idx = st.selectbox(
+                "Active Account",
+                range(len(labels)),
+                format_func=lambda i: labels[i],
+            )
+            user = dict(matching_users[selected_idx])
+        else:
+            fallback_mobile = "26774615100" if role_choice == "employee" else "26777802828"
+            fallback_uid = "USR-003" if role_choice == "employee" else "USR-001"
+            user = {
+                "user_id": fallback_uid,
+                "mobile_number": fallback_mobile,
+                "role": role_choice,
+                "full_name": f"Test {role_choice.replace('_', ' ').title()}",
+            }
+
+        user["role"] = role_choice
+        st.session_state.user = user
+        st.divider()
+        st.write(f"**User:** {user.get('full_name', '')} (`{user.get('mobile_number', '')}`)")
+        st.write(f"**Role:** {role_choice}")
+
     role = user["role"]
-
-    # Force password change on first login or after reset
-    if str(user.get("must_change_password", "")).upper() == "TRUE":
-        st.warning("You must set a new password before continuing.")
-        with st.form("change_pw_form"):
-            new_pw = st.text_input("New Password", type="password")
-            confirm_pw = st.text_input("Confirm New Password", type="password")
-            save_pw = st.form_submit_button("Save Password")
-        if save_pw:
-            if len(new_pw) < 6 or new_pw != confirm_pw:
-                st.error("Passwords must match and be at least 6 characters.")
-            else:
-                repo.set_new_password(user["user_id"], new_pw)
-                st.session_state.user["must_change_password"] = "FALSE"
-                st.success("Password updated.")
-                st.rerun()
-        return
-
-    # Sidebar header & logout
-    st.sidebar.write(f"**User:** {user['mobile_number']}")
-    st.sidebar.write(f"**Role:** {role}")
-    if st.sidebar.button("Logout"):
-        st.session_state.user = None
-        st.rerun()
 
     # ADMIN / SUPER ADMIN VIEW
     if role in ("super_admin", "admin"):
@@ -84,14 +98,14 @@ def main():
 
         with tabs[0]:
             st.subheader("Overview")
-            leave_reqs = repo._ws("leave_requests").get_all_records()
-            rest_reqs = repo._ws("rest_day_requests").get_all_records()
-            payroll_rows = repo._ws("payroll_items").get_all_records()
+            leave_reqs = _safe_records(repo, "leave_requests", "leave_records")
+            rest_reqs = _safe_records(repo, "rest_day_requests", "rest_days")
+            payroll_rows = _safe_records(repo, "payroll_items", "payroll")
 
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("Active Employees", len(employees))
-            c2.metric("Pending Leave", sum(1 for r in leave_reqs if r.get("status") == "pending"))
-            c3.metric("Pending Rest Days", sum(1 for r in rest_reqs if r.get("status") == "pending"))
+            c2.metric("Pending Leave", sum(1 for r in leave_reqs if str(r.get("status", "")).lower() == "pending"))
+            c3.metric("Pending Rest Days", sum(1 for r in rest_reqs if str(r.get("status", "")).lower() == "pending"))
             c4.metric("Payroll Net Total (BWP)", f"{sum(float(r.get('payslip_net') or 0) for r in payroll_rows):,.2f}")
 
         with tabs[1]:
@@ -124,60 +138,64 @@ def main():
                             "bank_name": bank_name, "branch_code": branch_code, "bank_account_number": acct_num,
                         },
                     )
-                    st.success(f"Created {res['employee_id']}. One-time temp code: `{res['temp_code']}`")
+                    st.success(f"Created {res['employee_id']} ({full_name}).")
+                    st.rerun()
                 except Exception as exc:
                     st.error(str(exc))
-
-            st.markdown("#### Reset User Password")
-            all_users = repo._ws("users").get_all_records()
-            user_choices = {f"{u['mobile_number']} ({u['role']})": u["user_id"] for u in all_users}
-            if user_choices:
-                selected_u_label = st.selectbox("Select User", list(user_choices.keys()))
-                if st.button("Generate One-Time Reset Code"):
-                    code = repo.reset_user_password(user["user_id"], user_choices[selected_u_label])
-                    st.warning(f"Share this one-time code once: `{code}`")
 
         with tabs[2]:
             st.subheader("Leave Management")
             for e in employees:
-                st.write(f"- **{e['full_name']}** ({e['employee_id']}): **{repo.get_leave_balance(e['employee_id']):.2f}** annual leave days")
+                try:
+                    bal_val = repo.get_leave_balance(e["employee_id"])
+                except Exception:
+                    bal_val = 0.0
+                st.write(f"- **{e['full_name']}** ({e['employee_id']}): **{bal_val:.2f}** annual leave days")
 
-            reqs = repo._ws("leave_requests").get_all_records()
+            reqs = _safe_records(repo, "leave_requests", "leave_records")
             for r in reqs:
-                if r.get("status") == "pending":
+                if str(r.get("status", "")).lower() == "pending":
                     emp = emp_map.get(r["employee_id"], {})
                     curr_bal = repo.get_leave_balance(r["employee_id"])
-                    projected = round(curr_bal - float(r.get("days") or 0), 2)
-                    st.markdown(f"**{r['request_id']}** — {emp.get('full_name', r['employee_id'])} | {r['leave_type']} | {r['days']} days ({r['start_date']} to {r['end_date']})")
-                    if r.get("leave_type") == "annual" and projected < 0:
+                    days_val = float(r.get("days") or r.get("days_requested") or 0)
+                    projected = round(curr_bal - days_val, 2)
+                    req_id = r.get("request_id") or r.get("leave_id")
+                    st.markdown(f"**{req_id}** — {emp.get('full_name', r['employee_id'])} | {r['leave_type']} | {days_val} days ({r['start_date']} to {r['end_date']})")
+                    if str(r.get("leave_type", "")).lower() == "annual" and projected < 0:
                         st.warning(f"Approving brings balance to {projected:.2f} days (tracked only; never deducted from pay).")
                     col_a, col_b = st.columns(2)
-                    if col_a.button("Approve", key=f"l_app_{r['request_id']}"):
-                        repo.decide_leave_request(user["user_id"], r["request_id"], "approved")
+                    if col_a.button("Approve", key=f"l_app_{req_id}"):
+                        repo.decide_leave_request(user["user_id"], req_id, "approved")
                         st.rerun()
-                    if col_b.button("Decline", key=f"l_dec_{r['request_id']}"):
-                        repo.decide_leave_request(user["user_id"], r["request_id"], "declined")
+                    if col_b.button("Decline", key=f"l_dec_{req_id}"):
+                        repo.decide_leave_request(user["user_id"], req_id, "declined")
                         st.rerun()
 
         with tabs[3]:
             st.subheader("Rest Days (No Negative Balance)")
             for e in employees:
-                st.write(f"- **{e['full_name']}** ({e['employee_id']}): **{repo.get_rest_day_balance(e['employee_id'])}** rest days")
+                try:
+                    r_bal_val = repo.get_rest_day_balance(e["employee_id"])
+                except Exception:
+                    r_bal_val = 0
+                st.write(f"- **{e['full_name']}** ({e['employee_id']}): **{r_bal_val}** rest days")
 
-            r_reqs = repo._ws("rest_day_requests").get_all_records()
+            r_reqs = _safe_records(repo, "rest_day_requests", "rest_days")
             for r in r_reqs:
-                if r.get("status") == "pending":
+                if str(r.get("status", "")).lower() == "pending":
                     emp = emp_map.get(r["employee_id"], {})
-                    st.markdown(f"**{r['request_id']}** — {emp.get('full_name', r['employee_id'])} | {r['days']} days ({r['start_date']} to {r['end_date']})")
+                    req_id = r.get("request_id") or r.get("rest_id")
+                    days_val = r.get("days") or r.get("days_taken")
+                    st.markdown(f"**{req_id}** — {emp.get('full_name', r['employee_id'])} | {days_val} days ({r.get('start_date', r.get('rest_date', ''))} to {r.get('end_date', r.get('rest_date', ''))})")
                     col_a, col_b = st.columns(2)
-                    if col_a.button("Approve Rest", key=f"r_app_{r['request_id']}"):
+                    if col_a.button("Approve Rest", key=f"r_app_{req_id}"):
                         try:
-                            repo.decide_rest_day_request(user["user_id"], r["request_id"], "approved")
+                            repo.decide_rest_day_request(user["user_id"], req_id, "approved")
                             st.rerun()
                         except Exception as exc:
                             st.error(str(exc))
-                    if col_b.button("Decline Rest", key=f"r_dec_{r['request_id']}"):
-                        repo.decide_rest_day_request(user["user_id"], r["request_id"], "declined")
+                    if col_b.button("Decline Rest", key=f"r_dec_{req_id}"):
+                        repo.decide_rest_day_request(user["user_id"], req_id, "declined")
                         st.rerun()
 
         with tabs[4]:
@@ -191,7 +209,7 @@ def main():
 
                 with st.form("payroll_form"):
                     c1, c2 = st.columns(2)
-                    basic = c1.number_input("Basic Salary", value=float(sel_emp.get("basic_salary") or 0), step=50.0)
+                    basic = c1.number_input("Basic Salary", value=float(sel_emp.get("basic_salary") or sel_emp.get("basic_salary_bwp") or 0), step=50.0)
                     leave_pay = c1.number_input("Leave Days Pay", value=0.0, step=50.0)
                     other_earn = c1.number_input("Other Earning (Unlabelled Row)", value=0.0, step=50.0)
                     amt_km = c1.number_input("Amount Per Kilometre", value=0.0, step=50.0)
@@ -231,9 +249,9 @@ def main():
                     mime="application/pdf",
                 )
 
-                emp_user = next((u for u in repo._ws("users").get_all_records() if u["user_id"] == sel_emp["user_id"]), {})
+                emp_user = next((u for u in sheet_users if u.get("user_id") == sel_emp.get("user_id")), {})
                 wa_url = build_whatsapp_summary_url(
-                    emp_user.get("mobile_number", ""),
+                    emp_user.get("mobile_number", sel_emp.get("mobile_number", "")),
                     sel_emp["full_name"],
                     repo.get_leave_balance(sel_emp["employee_id"]),
                     repo.get_rest_day_balance(sel_emp["employee_id"]),
@@ -252,13 +270,24 @@ def main():
     else:
         emp = repo.get_employee_by_user_id(user["user_id"])
         if not emp:
-            st.error("Employee profile not linked.")
+            # Fallback match by mobile number if user_id wasn't linked yet
+            employees = repo.list_employees(include_inactive=True)
+            emp = next(
+                (e for e in employees if str(e.get("mobile_number", "")).strip() == str(user.get("mobile_number", "")).strip()),
+                None,
+            )
+        if not emp:
+            st.error("Employee profile not linked. Switch to Admin/Super Admin and enrol this employee first.")
             return
 
         t1, t2, t3 = st.tabs(["My Leave", "My Rest Days", "My Payslip"])
 
         with t1:
-            bal = repo.get_leave_balance(emp["employee_id"])
+            try:
+                bal = repo.get_leave_balance(emp["employee_id"])
+            except Exception as exc:
+                st.warning(f"Check employee start_date format (YYYY-MM-DD): {exc}")
+                bal = 0.0
             st.metric("Annual Leave Balance", f"{bal:.2f} days")
             with st.form("emp_leave_form"):
                 l_type = st.selectbox("Leave Type", ["annual", "sick"])
@@ -272,7 +301,11 @@ def main():
                 st.success(f"Submitted {req_id}")
 
         with t2:
-            r_bal = repo.get_rest_day_balance(emp["employee_id"])
+            try:
+                r_bal = repo.get_rest_day_balance(emp["employee_id"])
+            except Exception as exc:
+                st.warning(f"Check employee start_date format (YYYY-MM-DD): {exc}")
+                r_bal = 0
             st.metric("Rest Days Balance", f"{r_bal} days")
             with st.form("emp_rest_form"):
                 rs_date = st.text_input("Start Date (YYYY-MM-DD)", value="2026-12-20")
@@ -287,24 +320,10 @@ def main():
                     st.error(str(exc))
 
         with t3:
-            p_rows = [r for r in repo._ws("payroll_items").get_all_records() if r["employee_id"] == emp["employee_id"]]
+            p_rows = [
+                r for r in _safe_records(repo, "payroll_items", "payroll")
+                if r.get("employee_id") == emp["employee_id"]
+            ]
             if not p_rows:
                 st.info("No payslip records available yet.")
             else:
-                latest = p_rows[-1]
-                st.write(f"**Month:** {latest['month']} | **Payslip Net Pay:** BWP {float(latest['payslip_net']):,.2f}")
-                st.info(
-                    f"Food Allowance (Paid separately — outside payslip & PAYE): BWP {float(latest.get('food_allowance') or 0):,.2f} | "
-                    f"Mobile Allowance: BWP {float(latest.get('mobile_allowance') or 0):,.2f}"
-                )
-                pdf_bytes = generate_payslip_pdf(emp, latest, latest["month"], "27th of Month")
-                st.download_button(
-                    "Download My Payslip PDF",
-                    data=pdf_bytes,
-                    file_name=f"my_payslip_{latest['month']}.pdf",
-                    mime="application/pdf",
-                )
-
-
-if __name__ == "__main__":
-    main()

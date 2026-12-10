@@ -1,6 +1,5 @@
 streamlit
 gspread
 google-auth
-argon2-cffi
 pandas
 reportlab

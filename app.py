@@ -327,3 +327,23 @@ def main():
             if not p_rows:
                 st.info("No payslip records available yet.")
             else:
+                latest = p_rows[-1]
+                period_label = latest.get("month") or latest.get("pay_period", "")
+                st.write(f"**Month:** {period_label} | **Payslip Net Pay:** BWP {float(latest.get('payslip_net') or 0):,.2f}")
+                food_val = float(latest.get("food_allowance") or latest.get("food_allowance_internal") or 0)
+                mob_val = float(latest.get("mobile_allowance") or latest.get("mobile_allowance_internal") or 0)
+                st.info(
+                    f"Food Allowance (Paid separately — outside payslip & PAYE): BWP {food_val:,.2f} | "
+                    f"Mobile Allowance: BWP {mob_val:,.2f}"
+                )
+                pdf_bytes = generate_payslip_pdf(emp, latest, period_label, "27th of Month")
+                st.download_button(
+                    "Download My Payslip PDF",
+                    data=pdf_bytes,
+                    file_name=f"my_payslip_{period_label}.pdf",
+                    mime="application/pdf",
+                )
+
+
+if __name__ == "__main__":
+    main()

@@ -38,7 +38,13 @@ def main():
                 st.rerun()
             except Exception as exc:
                 st.error(str(exc))
-        return
+            
+                
+        if st.button("Initialize & Seed Database (Run Once)"):
+            repo.initialize_and_seed()
+            st.success("Database initialized and seeded! Log in now.")
+        return    
+        
 
     user = st.session_state.user
     role = user["role"]

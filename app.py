@@ -2,7 +2,7 @@ import hashlib
 import hmac
 import os
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 import pandas as pd
 import streamlit as st
 from db.sheets_repo import BiremeSheetsRepo
@@ -42,11 +42,19 @@ def _safe_float(val: object, default: float | None = 0.0) -> float | None:
 
 
 def _parse_date(val: object, fallback: date) -> date:
+    if isinstance(val, datetime):
+        return val.date()
     if isinstance(val, date):
         return val
-    s = str(val or "").strip()[:10]
+    if isinstance(val, (int, float)):
+        return date(1899, 12, 30) + timedelta(days=int(val))
+    s = str(val or "").strip()
+    if not s:
+        return fallback
+    if s.isdigit():
+        return date(1899, 12, 30) + timedelta(days=int(s))
     try:
-        return date.fromisoformat(s)
+        return date.fromisoformat(s[:10])
     except ValueError:
         return fallback
 
@@ -54,6 +62,10 @@ def _parse_date(val: object, fallback: date) -> date:
 def _fmt_date(val: object) -> str:
     if val is None or str(val).strip() == "":
         return ""
+    if isinstance(val, datetime):
+        return val.date().isoformat()
+    if isinstance(val, date):
+        return val.isoformat()
     if isinstance(val, (int, float)):
         return (date(1899, 12, 30) + timedelta(days=int(val))).isoformat()
     s = str(val).strip()
@@ -104,8 +116,15 @@ def _calc_leave_balance(emp: dict, leave_ledger: list[dict]) -> float:
     emp_id = str(emp.get("employee_id", "")).strip()
     start_dt = _parse_date(emp.get("start_date"), date.today())
     today = date.today()
-    months_worked = max(0.0, (today.year - start_dt.year) * 12 + (today.month - start_dt.month))
-    accrued = months_worked * 1.25
+
+    if today < start_dt:
+        months_worked = 0
+    else:
+        months_worked = (today.year - start_dt.year) * 12 + (today.month - start_dt.month)
+        if start_dt.day == 1:
+            months_worked += 1
+
+    accrued = round(months_worked * 1.25, 2)
 
     deltas = 0.0
     for r in leave_ledger:
@@ -328,6 +347,7 @@ def _render_employee_self_service(
         st.metric("Rest Days Balance", f"{r_bal} days")
 
         st.markdown("#### Request Rest Days")
+
         def _sync_rest_days() -> None:
             s_val = st.session_state.get(f"{prefix}_rst_start")
             e_val = st.session_state.get(f"{prefix}_rst_end")
@@ -544,36 +564,54 @@ def main():
             st.markdown("#### Adjust Leave Balance (Opening Balance / Correction)")
             if employees:
                 adj_labels = {f"{e['full_name']} ({e['employee_id']})": e for e in employees}
+                adj_sel = st.selectbox("Employee", list(adj_labels.keys()), key="adj_lv_emp")
+                adj_emp = adj_labels[adj_sel]
+                current_calc = _calc_leave_balance(adj_emp, leave_ledger)
+                st.caption(f"Current calculated balance for {adj_emp['full_name']}: **{current_calc:.2f}** days")
+
                 with st.form("adj_leave_form"):
-                    adj_sel = st.selectbox("Employee", list(adj_labels.keys()), key="adj_lv_emp")
-                    adj_emp = adj_labels[adj_sel]
-                    current_calc = _calc_leave_balance(adj_emp, leave_ledger)
                     target_bal = st.number_input(
                         "Target Annual Leave Balance (days)",
                         min_value=-30.0,
                         step=0.25,
                         value=float(current_calc),
+                        key=f"adj_target_{adj_emp['employee_id']}",
                     )
                     adj_reason = st.text_input("Reason", value="Opening / HR balance adjustment")
                     adj_submit = st.form_submit_button("Apply Balance Adjustment")
+
                 if adj_submit:
-                    delta = round(float(target_bal) - current_calc, 2)
+                    fresh_calc = _calc_leave_balance(adj_emp, leave_ledger)
+                    delta = round(float(target_bal) - fresh_calc, 2)
                     if delta == 0.0:
-                        st.info("Balance is already at that value.")
+                        st.info("Balance is already at that value (delta = 0.00).")
                     else:
-                        ledger_ws = repo._ws("leave_ledger")
-                        ledger_id = f"LL-{os.urandom(3).hex().upper()}"
-                        ledger_ws.append_row([
-                            ledger_id,
-                            adj_emp["employee_id"],
-                            date.today().isoformat(),
-                            delta,
-                            adj_reason.strip() or "HR balance adjustment",
-                            user["user_id"],
-                        ])
-                        _invalidate_cache()
-                        st.success(f"Adjusted {adj_emp['full_name']} by {delta:+.2f} days ({ledger_id}).")
-                        st.rerun()
+                        try:
+                            ledger_ws = repo._ws("leave_ledger")
+                            ledger_headers = [h.strip() for h in ledger_ws.row_values(1)]
+                            ledger_id = f"LL-{os.urandom(3).hex().upper()}"
+                            row_map = {
+                                "ledger_id": ledger_id,
+                                "employee_id": adj_emp["employee_id"],
+                                "date": date.today().isoformat(),
+                                "leave_type": "annual",
+                                "days_delta": delta,
+                                "amount": delta,
+                                "reason": adj_reason.strip() or "HR balance adjustment",
+                                "created_by": user["user_id"],
+                            }
+                            if ledger_headers:
+                                ledger_ws.append_row([row_map.get(h, "") for h in ledger_headers], value_input_option="USER_ENTERED")
+                            else:
+                                ledger_ws.append_row(
+                                    [ledger_id, adj_emp["employee_id"], date.today().isoformat(), delta, row_map["reason"], user["user_id"]],
+                                    value_input_option="USER_ENTERED",
+                                )
+                            _invalidate_cache()
+                            st.success(f"Added {ledger_id} ({delta:+.2f} days) for {adj_emp['full_name']}.")
+                            st.rerun()
+                        except Exception as exc:
+                            st.error(f"Failed to write to leave_ledger: {exc}")
 
             pending_leave = [r for r in leave_reqs if str(r.get("status", "")).lower() == "pending"]
             if not pending_leave:

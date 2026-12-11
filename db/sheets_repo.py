@@ -43,8 +43,7 @@ SCHEMA = {
         "target_entity", "target_id", "details"
     ],
     "leave_ledger": [
-        "ledger_id", "employee_id", "date", "leave_type",
-        "amount", "reason", "created_by"
+        "ledger_id", "employee_id", "date", "days_delta", "reason", "created_by"
     ],
     "rest_day_ledger": [
         "ledger_id", "employee_id", "date", "amount", "reason", "created_by"
@@ -92,9 +91,17 @@ def _load_config() -> tuple[str, Dict[str, Any]]:
 
 
 def _parse_iso_date(raw_val: Any) -> date:
-    s = str(raw_val or "").strip()
+    if isinstance(val, datetime):
+        return val.date()
+    if isinstance(val, date):
+        return val
+    if isinstance(val, (int, float)):
+        return date(1899, 12, 30) + timedelta(days=int(val))
+    s = str(val or "").strip()
     if not s:
         return date.today()
+    if s.isdigit():
+        return date(1899, 12, 30) + timedelta(days=int(s))
     try:
         return date.fromisoformat(s[:10])
     except ValueError:
@@ -104,6 +111,18 @@ def _parse_iso_date(raw_val: Any) -> date:
             except ValueError:
                 continue
         return date.today()
+
+
+def _safe_num(raw_val: Any, default: float = 0.0) -> float:
+    if raw_val is None:
+        return default
+    s = str(raw_val).strip().replace(",", "")
+    if not s or s.startswith("="):
+        return default
+    try:
+        return float(s)
+    except ValueError:
+        return default
 
 
 class BiremeSheetsRepo:
@@ -332,10 +351,20 @@ class BiremeSheetsRepo:
             if start.day == 1:
                 months_elapsed += 1
         accrued = round(months_elapsed * 1.25, 2)
-        adj = sum(
-            float(r.get("amount") or 0) for r in self._safe_records("leave_ledger")
-            if r.get("employee_id") == employee_id and str(r.get("leave_type", "")).lower() == "annual"
-        )
+
+        adj = 0.0
+        for r in self._safe_records("leave_ledger"):
+            if str(r.get("employee_id", "")).strip() != str(employee_id).strip():
+                continue
+            if "leave_type" in r and str(r.get("leave_type", "")).strip():
+                if str(r.get("leave_type", "")).strip().lower() != "annual":
+                    continue
+            raw_val = r.get("days_delta") if "days_delta" in r else r.get("amount")
+            num = _safe_num(raw_val, default=float("nan"))
+            if num == num:  # not NaN
+                adj += num
+            else:
+                adj += _safe_num(r.get("reason"), 0.0)
         return round(accrued + adj, 2)
 
     def get_rest_day_balance(self, employee_id: str, as_of: Optional[date] = None) -> int:
@@ -351,8 +380,9 @@ class BiremeSheetsRepo:
             first_sunday = start + timedelta(days=days_until_sunday)
             sundays = ((as_of - first_sunday).days // 7) + 1 if first_sunday <= as_of else 0
         adj = sum(
-            int(float(r.get("amount") or 0)) for r in self._safe_records("rest_day_ledger")
-            if r.get("employee_id") == employee_id
+            int(_safe_num(r.get("days_delta") if "days_delta" in r else r.get("amount"), 0.0))
+            for r in self._safe_records("rest_day_ledger")
+            if str(r.get("employee_id", "")).strip() == str(employee_id).strip()
         )
         return max(0, sundays + adj)
 
@@ -406,11 +436,28 @@ class BiremeSheetsRepo:
                 if decision == "approved" and str(req.get("leave_type", "")).lower() == "annual":
                     days_val = float(req.get("days") or req.get("days_requested") or 0)
                     if self._has_ws("leave_ledger"):
-                        self._ws("leave_ledger").append_row([
-                            f"LLG-{uuid.uuid4().hex[:6].upper()}",
-                            req["employee_id"], date.today().isoformat(), "annual",
-                            -days_val, f"Approved leave {request_id}", actor_user_id
-                        ], value_input_option="USER_ENTERED")
+                        ledger_ws = self._ws("leave_ledger")
+                        ledger_headers = [h.strip() for h in ledger_ws.row_values(1)]
+                        ledger_id = f"LLG-{uuid.uuid4().hex[:6].upper()}"
+                        reason_txt = f"Approved leave {request_id}"
+                        ledger_map = {
+                            "ledger_id": ledger_id,
+                            "employee_id": req["employee_id"],
+                            "date": date.today().isoformat(),
+                            "leave_type": "annual",
+                            "days_delta": -days_val,
+                            "amount": -days_val,
+                            "reason": reason_txt,
+                            "created_by": actor_user_id,
+                        }
+                        if ledger_headers:
+                            ledger_row = [ledger_map.get(h, "") for h in ledger_headers]
+                            ledger_ws.append_row(ledger_row, value_input_option="USER_ENTERED")
+                        else:
+                            ledger_ws.append_row(
+                                [ledger_id, req["employee_id"], date.today().isoformat(), -days_val, reason_txt, actor_user_id],
+                                value_input_option="USER_ENTERED",
+                            )
                 self._log_audit(actor_user_id, f"LEAVE_{decision.upper()}", "leave_requests", request_id, {}, {"status": decision}, "Leave decision recorded")
                 return
 
@@ -455,11 +502,26 @@ class BiremeSheetsRepo:
                     if bal - days < 0:
                         raise ValueError(f"Insufficient rest days ({bal}) for {days} requested.")
                     if self._has_ws("rest_day_ledger"):
-                        self._ws("rest_day_ledger").append_row([
-                            f"RLG-{uuid.uuid4().hex[:6].upper()}",
-                            req["employee_id"], date.today().isoformat(), -days,
-                            f"Approved rest days {request_id}", actor_user_id
-                        ], value_input_option="USER_ENTERED")
+                        ledger_ws = self._ws("rest_day_ledger")
+                        ledger_headers = [h.strip() for h in ledger_ws.row_values(1)]
+                        ledger_id = f"RLG-{uuid.uuid4().hex[:6].upper()}"
+                        reason_txt = f"Approved rest days {request_id}"
+                        ledger_map = {
+                            "ledger_id": ledger_id,
+                            "employee_id": req["employee_id"],
+                            "date": date.today().isoformat(),
+                            "days_delta": -days,
+                            "amount": -days,
+                            "reason": reason_txt,
+                            "created_by": actor_user_id,
+                        }
+                        if ledger_headers:
+                            ledger_ws.append_row([ledger_map.get(h, "") for h in ledger_headers], value_input_option="USER_ENTERED")
+                        else:
+                            ledger_ws.append_row(
+                                [ledger_id, req["employee_id"], date.today().isoformat(), -days, reason_txt, actor_user_id],
+                                value_input_option="USER_ENTERED",
+                            )
                 for col_name, val in [
                     ("status", decision),
                     ("decided_by", actor_user_id),
@@ -474,10 +536,22 @@ class BiremeSheetsRepo:
         current_bal = self.get_rest_day_balance(employee_id)
         if current_bal + int(delta) < 0:
             raise ValueError(f"Rest day balance cannot go below 0 (current: {current_bal}, adjustment: {delta}).")
-        self._ws("rest_day_ledger").append_row([
-            f"RLG-{uuid.uuid4().hex[:6].upper()}",
-            employee_id, date.today().isoformat(), int(delta), reason, actor_user_id
-        ], value_input_option="USER_ENTERED")
+        ledger_ws = self._ws("rest_day_ledger")
+        ledger_headers = [h.strip() for h in ledger_ws.row_values(1)]
+        ledger_id = f"RLG-{uuid.uuid4().hex[:6].upper()}"
+        ledger_map = {
+            "ledger_id": ledger_id,
+            "employee_id": employee_id,
+            "date": date.today().isoformat(),
+            "days_delta": int(delta),
+            "amount": int(delta),
+            "reason": reason,
+            "created_by": actor_user_id,
+        }
+        if ledger_headers:
+            ledger_ws.append_row([ledger_map.get(h, "") for h in ledger_headers], value_input_option="USER_ENTERED")
+        else:
+            ledger_ws.append_row([ledger_id, employee_id, date.today().isoformat(), int(delta), reason, actor_user_id], value_input_option="USER_ENTERED")
         new_bal = self.get_rest_day_balance(employee_id)
         self._log_audit(actor_user_id, "ADJUST_REST_DAYS", "rest_day_ledger", employee_id, {"before": current_bal}, {"after": new_bal}, reason)
         return new_bal

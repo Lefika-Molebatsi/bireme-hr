@@ -571,4 +571,55 @@ def main():
             if sub_r:
                 try:
                     req_id = repo.submit_rest_day_request(
-                        user["user_id"], emp["employee_id"], rs_date.
+                        user["user_id"], emp["employee_id"], rs_date.isoformat(), re_date.isoformat(), int(r_days)
+                    )
+                    _invalidate_cache()
+                    st.success(f"Submitted {req_id}")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+
+        with t3:
+            p_rows = [
+                r for r in payroll_rows
+                if str(r.get("employee_id", "")).strip() == str(emp["employee_id"]).strip()
+            ]
+            if not p_rows:
+                st.info("No payslip records available yet.")
+            else:
+                latest_raw = p_rows[-1]
+                latest = _sanitize_payroll_for_pdf(latest_raw, emp)
+                period_label = str(latest.get("pay_period") or latest.get("month") or "Current")
+
+                st.markdown(f"#### Payslip Summary — {period_label}")
+                m1, m2, m3 = st.columns(3)
+                m1.metric("Gross Pay (BWP)", f"{latest['payslip_gross']:,.2f}")
+                m2.metric("Deductions (BWP)", f"{latest['payslip_deductions']:,.2f}")
+                m3.metric("Net Pay (BWP)", f"{latest['payslip_net']:,.2f}")
+
+                breakdown = pd.DataFrame([
+                    {"Line Item": "Basic Salary", "Amount (BWP)": latest["basic_salary"]},
+                    {"Line Item": "Overtime Pay", "Amount (BWP)": latest["overtime_pay"]},
+                    {"Line Item": "Trip Bonus", "Amount (BWP)": latest["trip_bonus"]},
+                    {"Line Item": "Other Taxable Earnings", "Amount (BWP)": latest["other_taxable_earnings"]},
+                    {"Line Item": "PAYE Tax", "Amount (BWP)": -latest["paye_tax"]},
+                    {"Line Item": "Other Deductions", "Amount (BWP)": -latest["other_deductions"]},
+                    {"Line Item": "Payslip Net Pay", "Amount (BWP)": latest["payslip_net"]},
+                ])
+                st.dataframe(breakdown, use_container_width=True, hide_index=True)
+
+                st.info(
+                    f"Paid separately (outside payslip & PAYE): Food Allowance BWP {latest['food_allowance_internal']:,.2f} | "
+                    f"Mobile Allowance BWP {latest['mobile_allowance_internal']:,.2f}"
+                )
+                pdf_bytes = generate_payslip_pdf(emp, latest, period_label, "27th of Month")
+                st.download_button(
+                    "Download My Payslip PDF",
+                    data=pdf_bytes,
+                    file_name=f"my_payslip_{period_label}.pdf",
+                    mime="application/pdf",
+                )
+
+
+if __name__ == "__main__":
+    main()

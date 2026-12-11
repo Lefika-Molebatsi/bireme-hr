@@ -2,7 +2,7 @@ import hashlib
 import hmac
 import os
 import time
-from datetime import date, timedelta
+from datetime import date
 import pandas as pd
 import streamlit as st
 from db.sheets_repo import BiremeSheetsRepo
@@ -29,7 +29,7 @@ def get_repo() -> BiremeSheetsRepo:
     return BiremeSheetsRepo()
 
 
-def _safe_float(val: object, default: float = 0.0) -> float:
+def _safe_float(val: object, default: float | None = 0.0) -> float | None:
     if val is None:
         return default
     s = str(val).strip().replace(",", "")
@@ -76,22 +76,14 @@ def _load_snapshot(repo: BiremeSheetsRepo, force: bool = False) -> dict:
                 continue
         return []
 
-    users = read_tab("users")
-    employees = read_tab("employees")
-    leave_records = read_tab("leave_records", "leave_requests")
-    rest_days = read_tab("rest_days", "rest_day_requests")
-    payroll = read_tab("payroll", "payroll_items")
-    leave_ledger = read_tab("leave_ledger")
-    rest_ledger = read_tab("rest_day_ledger")
-
     data = {
-        "users": users,
-        "employees": employees,
-        "leave_records": leave_records,
-        "rest_days": rest_days,
-        "payroll": payroll,
-        "leave_ledger": leave_ledger,
-        "rest_ledger": rest_ledger,
+        "users": read_tab("users"),
+        "employees": read_tab("employees"),
+        "leave_records": read_tab("leave_records", "leave_requests"),
+        "rest_days": read_tab("rest_days", "rest_day_requests"),
+        "payroll": read_tab("payroll", "payroll_items"),
+        "leave_ledger": read_tab("leave_ledger"),
+        "rest_ledger": read_tab("rest_day_ledger"),
     }
     st.session_state["sheet_cache"] = {"ts": now, "data": data}
     return data
@@ -103,17 +95,25 @@ def _calc_leave_balance(emp: dict, leave_ledger: list[dict]) -> float:
     today = date.today()
     months_worked = max(0.0, (today.year - start_dt.year) * 12 + (today.month - start_dt.month))
     accrued = months_worked * 1.25
-    deltas = sum(
-        _safe_float(r.get("days_delta") if "days_delta" in r else r.get("amount"), 0.0)
-        for r in leave_ledger
-        if str(r.get("employee_id", "")).strip() == emp_id
-    )
+
+    deltas = 0.0
+    for r in leave_ledger:
+        if str(r.get("employee_id", "")).strip() != emp_id:
+            continue
+        raw_delta = r.get("days_delta") if "days_delta" in r else r.get("amount")
+        val = _safe_float(raw_delta, None)
+        if val is None:
+            # Recover from shifted row where reason holds the numeric delta
+            reason_val = _safe_float(r.get("reason"), 0.0) or 0.0
+            deltas += reason_val
+        else:
+            deltas += val
     return round(accrued + deltas, 2)
 
 
 def _calc_rest_balance(emp_id: str, rest_ledger: list[dict]) -> int:
     total = sum(
-        _safe_float(r.get("days_delta") if "days_delta" in r else r.get("amount"), 0.0)
+        (_safe_float(r.get("days_delta") if "days_delta" in r else r.get("amount"), 0.0) or 0.0)
         for r in rest_ledger
         if str(r.get("employee_id", "")).strip() == str(emp_id).strip()
     )
@@ -121,19 +121,19 @@ def _calc_rest_balance(emp_id: str, rest_ledger: list[dict]) -> int:
 
 
 def _sanitize_payroll_for_pdf(row: dict, emp: dict) -> dict:
-    basic = _safe_float(row.get("basic_salary"), _safe_float(emp.get("basic_salary_bwp"), 0.0))
-    overtime = _safe_float(row.get("overtime_pay"), 0.0)
-    trip_bonus = _safe_float(row.get("trip_bonus"), 0.0)
-    other_earn = _safe_float(row.get("other_taxable_earnings"), _safe_float(row.get("other_earning"), 0.0))
-    paye = _safe_float(row.get("paye_tax"), _safe_float(row.get("paye"), 0.0))
-    other_ded = _safe_float(row.get("other_deductions"), 0.0)
+    basic = _safe_float(row.get("basic_salary"), _safe_float(emp.get("basic_salary_bwp"), 0.0) or 0.0) or 0.0
+    overtime = _safe_float(row.get("overtime_pay"), 0.0) or 0.0
+    trip_bonus = _safe_float(row.get("trip_bonus"), 0.0) or 0.0
+    other_earn = _safe_float(row.get("other_taxable_earnings"), _safe_float(row.get("other_earning"), 0.0) or 0.0) or 0.0
+    paye = _safe_float(row.get("paye_tax"), _safe_float(row.get("paye"), 0.0) or 0.0) or 0.0
+    other_ded = _safe_float(row.get("other_deductions"), 0.0) or 0.0
 
-    gross = _safe_float(row.get("payslip_gross"), basic + overtime + trip_bonus + other_earn)
-    deductions = _safe_float(row.get("payslip_deductions"), paye + other_ded)
-    net = _safe_float(row.get("payslip_net"), gross - deductions)
+    gross = _safe_float(row.get("payslip_gross"), basic + overtime + trip_bonus + other_earn) or 0.0
+    deductions = _safe_float(row.get("payslip_deductions"), paye + other_ded) or 0.0
+    net = _safe_float(row.get("payslip_net"), gross - deductions) or 0.0
 
-    food_internal = _safe_float(row.get("food_allowance_internal"), _safe_float(row.get("food_allowance"), 600.0))
-    mob_internal = _safe_float(row.get("mobile_allowance_internal"), _safe_float(row.get("mobile_allowance"), 150.0))
+    food_internal = _safe_float(row.get("food_allowance_internal"), _safe_float(row.get("food_allowance"), 600.0) or 600.0) or 600.0
+    mob_internal = _safe_float(row.get("mobile_allowance_internal"), _safe_float(row.get("mobile_allowance"), 150.0) or 150.0) or 150.0
 
     cleaned = dict(row)
     cleaned.update({
@@ -149,7 +149,7 @@ def _sanitize_payroll_for_pdf(row: dict, emp: dict) -> dict:
         "payslip_net": net,
         "food_allowance_internal": food_internal,
         "mobile_allowance_internal": mob_internal,
-        "total_cash_disbursed": _safe_float(row.get("total_cash_disbursed"), net + food_internal + mob_internal),
+        "total_cash_disbursed": _safe_float(row.get("total_cash_disbursed"), net + food_internal + mob_internal) or 0.0,
     })
     return cleaned
 
@@ -320,7 +320,7 @@ def main():
             c1.metric("Active Employees", len(employees))
             c2.metric("Pending Leave", sum(1 for r in leave_reqs if str(r.get("status", "")).lower() == "pending"))
             c3.metric("Pending Rest Days", sum(1 for r in rest_reqs if str(r.get("status", "")).lower() == "pending"))
-            c4.metric("Payroll Net Total (BWP)", f"{sum(_safe_float(r.get('payslip_net'), 0.0) for r in payroll_rows):,.2f}")
+            c4.metric("Payroll Net Total (BWP)", f"{sum((_safe_float(r.get('payslip_net'), 0.0) or 0.0) for r in payroll_rows):,.2f}")
 
         with tabs[1]:
             st.subheader("Employees & Bank Details")
@@ -385,7 +385,7 @@ def main():
             for r in pending_leave:
                 emp = emp_map.get(str(r.get("employee_id", "")).strip(), {})
                 curr_bal = _calc_leave_balance(emp, leave_ledger) if emp else 0.0
-                days_val = _safe_float(r.get("days_requested") or r.get("days"), 0.0)
+                days_val = _safe_float(r.get("days_requested") or r.get("days"), 0.0) or 0.0
                 projected = round(curr_bal - days_val, 2)
                 req_id = r.get("leave_id") or r.get("request_id")
                 st.markdown(f"**{req_id}** — {emp.get('full_name', r.get('employee_id'))} | {r.get('leave_type')} | {days_val} days ({r.get('start_date')} to {r.get('end_date')})")
@@ -439,7 +439,7 @@ def main():
 
                 with st.form("payroll_form"):
                     c1, c2 = st.columns(2)
-                    basic = c1.number_input("Basic Salary", value=_safe_float(sel_emp.get("basic_salary_bwp"), 0.0), step=50.0)
+                    basic = c1.number_input("Basic Salary", value=_safe_float(sel_emp.get("basic_salary_bwp"), 0.0) or 0.0, step=50.0)
                     leave_pay = c1.number_input("Leave Days Pay", value=0.0, step=50.0)
                     other_earn = c1.number_input("Other Earning (Unlabelled Row)", value=0.0, step=50.0)
                     amt_km = c1.number_input("Amount Per Kilometre", value=0.0, step=50.0)
@@ -571,55 +571,4 @@ def main():
             if sub_r:
                 try:
                     req_id = repo.submit_rest_day_request(
-                        user["user_id"], emp["employee_id"], rs_date.isoformat(), re_date.isoformat(), int(r_days)
-                    )
-                    _invalidate_cache()
-                    st.success(f"Submitted {req_id}")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(str(exc))
-
-        with t3:
-            p_rows = [
-                r for r in payroll_rows
-                if str(r.get("employee_id", "")).strip() == str(emp["employee_id"]).strip()
-            ]
-            if not p_rows:
-                st.info("No payslip records available yet.")
-            else:
-                latest_raw = p_rows[-1]
-                latest = _sanitize_payroll_for_pdf(latest_raw, emp)
-                period_label = str(latest.get("pay_period") or latest.get("month") or "Current")
-
-                st.markdown(f"#### Payslip Summary — {period_label}")
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Gross Pay (BWP)", f"{latest['payslip_gross']:,.2f}")
-                m2.metric("Deductions (BWP)", f"{latest['payslip_deductions']:,.2f}")
-                m3.metric("Net Pay (BWP)", f"{latest['payslip_net']:,.2f}")
-
-                breakdown = pd.DataFrame([
-                    {"Line Item": "Basic Salary", "Amount (BWP)": latest["basic_salary"]},
-                    {"Line Item": "Overtime Pay", "Amount (BWP)": latest["overtime_pay"]},
-                    {"Line Item": "Trip Bonus", "Amount (BWP)": latest["trip_bonus"]},
-                    {"Line Item": "Other Taxable Earnings", "Amount (BWP)": latest["other_taxable_earnings"]},
-                    {"Line Item": "PAYE Tax", "Amount (BWP)": -latest["paye_tax"]},
-                    {"Line Item": "Other Deductions", "Amount (BWP)": -latest["other_deductions"]},
-                    {"Line Item": "Payslip Net Pay", "Amount (BWP)": latest["payslip_net"]},
-                ])
-                st.dataframe(breakdown, use_container_width=True, hide_index=True)
-
-                st.info(
-                    f"Paid separately (outside payslip & PAYE): Food Allowance BWP {latest['food_allowance_internal']:,.2f} | "
-                    f"Mobile Allowance BWP {latest['mobile_allowance_internal']:,.2f}"
-                )
-                pdf_bytes = generate_payslip_pdf(emp, latest, period_label, "27th of Month")
-                st.download_button(
-                    "Download My Payslip PDF",
-                    data=pdf_bytes,
-                    file_name=f"my_payslip_{period_label}.pdf",
-                    mime="application/pdf",
-                )
-
-
-if __name__ == "__main__":
-    main()
+                        user["user_id"], emp["employee_id"], rs_date.

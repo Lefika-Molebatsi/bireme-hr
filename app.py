@@ -2,7 +2,7 @@ import hashlib
 import hmac
 import os
 import time
-from datetime import date
+from datetime import date, timedelta
 import pandas as pd
 import streamlit as st
 from db.sheets_repo import BiremeSheetsRepo
@@ -49,6 +49,17 @@ def _parse_date(val: object, fallback: date) -> date:
         return date.fromisoformat(s)
     except ValueError:
         return fallback
+
+
+def _fmt_date(val: object) -> str:
+    if val is None or str(val).strip() == "":
+        return ""
+    if isinstance(val, (int, float)):
+        return (date(1899, 12, 30) + timedelta(days=int(val))).isoformat()
+    s = str(val).strip()
+    if s.isdigit():
+        return (date(1899, 12, 30) + timedelta(days=int(s))).isoformat()
+    return s[:10]
 
 
 def _invalidate_cache() -> None:
@@ -103,7 +114,6 @@ def _calc_leave_balance(emp: dict, leave_ledger: list[dict]) -> float:
         raw_delta = r.get("days_delta") if "days_delta" in r else r.get("amount")
         val = _safe_float(raw_delta, None)
         if val is None:
-            # Recover from shifted row where reason holds the numeric delta
             reason_val = _safe_float(r.get("reason"), 0.0) or 0.0
             deltas += reason_val
         else:
@@ -388,7 +398,7 @@ def main():
                 days_val = _safe_float(r.get("days_requested") or r.get("days"), 0.0) or 0.0
                 projected = round(curr_bal - days_val, 2)
                 req_id = r.get("leave_id") or r.get("request_id")
-                st.markdown(f"**{req_id}** — {emp.get('full_name', r.get('employee_id'))} | {r.get('leave_type')} | {days_val} days ({r.get('start_date')} to {r.get('end_date')})")
+                st.markdown(f"**{req_id}** — {emp.get('full_name', r.get('employee_id'))} | {r.get('leave_type')} | {days_val} days ({_fmt_date(r.get('start_date'))} to {_fmt_date(r.get('end_date'))})")
                 if str(r.get("leave_type", "")).lower() == "annual" and projected < 0:
                     st.warning(f"Approving brings balance to {projected:.2f} days (tracked only; never deducted from pay).")
                 col_a, col_b = st.columns(2)
@@ -414,7 +424,7 @@ def main():
                 emp = emp_map.get(str(r.get("employee_id", "")).strip(), {})
                 req_id = r.get("rest_id") or r.get("request_id")
                 days_val = r.get("days_taken") or r.get("days")
-                st.markdown(f"**{req_id}** — {emp.get('full_name', r.get('employee_id'))} | {days_val} days ({r.get('rest_date', r.get('start_date', ''))})")
+                st.markdown(f"**{req_id}** — {emp.get('full_name', r.get('employee_id'))} | {days_val} days ({_fmt_date(r.get('rest_date') or r.get('start_date'))})")
                 col_a, col_b = st.columns(2)
                 if col_a.button("Approve Rest", key=f"r_app_{req_id}"):
                     try:
@@ -530,10 +540,21 @@ def main():
             st.markdown("#### Request Leave")
             l_type = st.selectbox("Leave Type", ["annual", "sick"])
             c_d1, c_d2 = st.columns(2)
-            s_date = c_d1.date_input("Start Date", value=date(2026, 12, 15))
-            e_date = c_d2.date_input("End Date", value=date(2026, 12, 16))
-            auto_days = float(max(0, (e_date - s_date).days + 1)) if e_date >= s_date else 0.5
-            days = st.number_input("Days (Auto-calculated from dates)", min_value=0.5, step=0.5, value=auto_days)
+            s_date = c_d1.date_input("Start Date", value=date(2026, 12, 16), key="lv_start")
+            e_date = c_d2.date_input("End Date", value=date(2026, 12, 19), key="lv_end")
+
+            calc_days = float(max(1, (e_date - s_date).days + 1)) if e_date >= s_date else 0.5
+            lv_range_sig = (s_date, e_date)
+            if st.session_state.get("lv_range_sig") != lv_range_sig:
+                st.session_state["lv_range_sig"] = lv_range_sig
+                st.session_state["lv_days_input"] = calc_days
+
+            days = st.number_input(
+                "Days (Auto-calculated from dates)",
+                min_value=0.5,
+                step=0.5,
+                key="lv_days_input",
+            )
             att_url = st.text_input("Sick Note Link / Reference (Optional)")
             if st.button("Request Leave", type="primary"):
                 if e_date < s_date:
@@ -551,33 +572,55 @@ def main():
             if my_leaves:
                 for lr in reversed(my_leaves[-10:]):
                     status = str(lr.get("status", "PENDING")).upper()
-                    badge = {"APPROVED": "Approved", "DECLINED": "Declined"}.get(status, "Pending")
-                    st.write(
-                        f"- **{lr.get('leave_id') or lr.get('request_id')}** | {lr.get('leave_type')} | "
-                        f"{lr.get('start_date')} to {lr.get('end_date')} ({lr.get('days_requested') or lr.get('days')}d) — **{badge}**"
-                    )
+                    req_code = lr.get("leave_id") or lr.get("request_id")
+                    start_lbl = _fmt_date(lr.get("start_date"))
+                    end_lbl = _fmt_date(lr.get("end_date"))
+                    raw_days = lr.get("days_requested") if lr.get("days_requested") not in (None, "") else lr.get("days")
+                    days_lbl = f"{_safe_float(raw_days, 0.0) or 0.0:g}d" if raw_days not in (None, "") else "days unrecorded"
+                    if status == "APPROVED":
+                        msg = f"Leave for **{start_lbl} to {end_lbl}** ({days_lbl}) was **approved**."
+                    elif status == "DECLINED":
+                        msg = f"Leave for **{start_lbl} to {end_lbl}** ({days_lbl}) was **declined**."
+                    else:
+                        msg = f"Leave for **{start_lbl} to {end_lbl}** ({days_lbl}) is **pending** approval."
+                    st.write(f"- **{req_code}** ({lr.get('leave_type')}): {msg}")
             else:
                 st.caption("No leave requests yet.")
 
         with t2:
             r_bal = _calc_rest_balance(emp["employee_id"], rest_ledger)
             st.metric("Rest Days Balance", f"{r_bal} days")
-            with st.form("emp_rest_form"):
-                rs_date = st.date_input("Start Date", value=date(2026, 12, 20))
-                re_date = st.date_input("End Date", value=date(2026, 12, 20))
-                default_r_days = max(1, (re_date - rs_date).days + 1) if re_date >= rs_date else 1
-                r_days = st.number_input("Rest Days Requested", min_value=1, step=1, value=default_r_days)
-                sub_r = st.form_submit_button("Request Rest Days")
-            if sub_r:
-                try:
-                    req_id = repo.submit_rest_day_request(
-                        user["user_id"], emp["employee_id"], rs_date.isoformat(), re_date.isoformat(), int(r_days)
-                    )
-                    _invalidate_cache()
-                    st.success(f"Submitted {req_id}")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(str(exc))
+
+            st.markdown("#### Request Rest Days")
+            rc1, rc2 = st.columns(2)
+            rs_date = rc1.date_input("Start Date", value=date(2026, 12, 22), key="rst_start")
+            re_date = rc2.date_input("End Date", value=date(2026, 12, 24), key="rst_end")
+
+            calc_r_days = int(max(1, (re_date - rs_date).days + 1)) if re_date >= rs_date else 1
+            rst_range_sig = (rs_date, re_date)
+            if st.session_state.get("rst_range_sig") != rst_range_sig:
+                st.session_state["rst_range_sig"] = rst_range_sig
+                st.session_state["rst_days_input"] = calc_r_days
+
+            r_days = st.number_input(
+                "Rest Days Requested (Auto-calculated from dates)",
+                min_value=1,
+                step=1,
+                key="rst_days_input",
+            )
+            if st.button("Request Rest Days", type="primary"):
+                if re_date < rs_date:
+                    st.error("End date cannot be earlier than start date.")
+                else:
+                    try:
+                        req_id = repo.submit_rest_day_request(
+                            user["user_id"], emp["employee_id"], rs_date.isoformat(), re_date.isoformat(), int(r_days)
+                        )
+                        _invalidate_cache()
+                        st.success(f"Submitted {req_id}")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(str(exc))
 
         with t3:
             p_rows = [

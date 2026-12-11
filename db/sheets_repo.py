@@ -91,7 +91,7 @@ def _load_config() -> tuple[str, Dict[str, Any]]:
 
 
 def _parse_iso_date(raw_val: Any) -> date:
-    if isinstance(val, datetime):
+    if isinstance(val := raw_val, datetime):
         return val.date()
     if isinstance(val, date):
         return val
@@ -138,7 +138,6 @@ class BiremeSheetsRepo:
         for candidate in candidates:
             if candidate in existing_titles:
                 return existing_titles[candidate]
-        # Fallback to gspread lookup (raises WorksheetNotFound if truly missing)
         return self.spreadsheet.worksheet(name)
 
     def _has_ws(self, name: str) -> bool:
@@ -340,7 +339,11 @@ class BiremeSheetsRepo:
 
     def get_leave_balance(self, employee_id: str, as_of: Optional[date] = None) -> float:
         as_of = as_of or date.today()
-        emp = next((e for e in self.list_employees(include_inactive=True) if e.get("employee_id") == employee_id), None)
+        emp_id = str(employee_id).strip()
+        emp = next(
+            (e for e in self.list_employees(include_inactive=True) if str(e.get("employee_id", "")).strip() == emp_id),
+            None,
+        )
         if not emp:
             return 0.0
         start = _parse_iso_date(emp.get("start_date"))
@@ -354,14 +357,14 @@ class BiremeSheetsRepo:
 
         adj = 0.0
         for r in self._safe_records("leave_ledger"):
-            if str(r.get("employee_id", "")).strip() != str(employee_id).strip():
+            if str(r.get("employee_id", "")).strip() != emp_id:
                 continue
             if "leave_type" in r and str(r.get("leave_type", "")).strip():
                 if str(r.get("leave_type", "")).strip().lower() != "annual":
                     continue
             raw_val = r.get("days_delta") if "days_delta" in r else r.get("amount")
             num = _safe_num(raw_val, default=float("nan"))
-            if num == num:  # not NaN
+            if num == num:
                 adj += num
             else:
                 adj += _safe_num(r.get("reason"), 0.0)
@@ -369,7 +372,11 @@ class BiremeSheetsRepo:
 
     def get_rest_day_balance(self, employee_id: str, as_of: Optional[date] = None) -> int:
         as_of = as_of or date.today()
-        emp = next((e for e in self.list_employees(include_inactive=True) if e.get("employee_id") == employee_id), None)
+        emp_id = str(employee_id).strip()
+        emp = next(
+            (e for e in self.list_employees(include_inactive=True) if str(e.get("employee_id", "")).strip() == emp_id),
+            None,
+        )
         if not emp:
             return 0
         start = _parse_iso_date(emp.get("start_date"))
@@ -379,11 +386,13 @@ class BiremeSheetsRepo:
             days_until_sunday = (6 - start.weekday()) % 7
             first_sunday = start + timedelta(days=days_until_sunday)
             sundays = ((as_of - first_sunday).days // 7) + 1 if first_sunday <= as_of else 0
-        adj = sum(
-            int(_safe_num(r.get("days_delta") if "days_delta" in r else r.get("amount"), 0.0))
-            for r in self._safe_records("rest_day_ledger")
-            if str(r.get("employee_id", "")).strip() == str(employee_id).strip()
-        )
+
+        adj = 0
+        for r in self._safe_records("rest_day_ledger"):
+            if str(r.get("employee_id", "")).strip() != emp_id:
+                continue
+            raw_delta = r.get("days_delta") if "days_delta" in r else r.get("amount")
+            adj += int(_safe_num(raw_delta, 0.0))
         return max(0, sundays + adj)
 
     def submit_leave_request(
@@ -393,11 +402,15 @@ class BiremeSheetsRepo:
         req_id = f"LVE-{uuid.uuid4().hex[:6].upper()}"
         ws = self._ws("leave_requests")
         headers = [h.strip() for h in ws.row_values(1)]
-        emp = next((e for e in self.list_employees(include_inactive=True) if e.get("employee_id") == employee_id), {})
+        emp_id = str(employee_id).strip()
+        emp = next(
+            (e for e in self.list_employees(include_inactive=True) if str(e.get("employee_id", "")).strip() == emp_id),
+            {},
+        )
         row_map = {
             "request_id": req_id,
             "leave_id": req_id,
-            "employee_id": employee_id,
+            "employee_id": emp_id,
             "employee_name": emp.get("full_name", ""),
             "leave_type": leave_type,
             "start_date": start_date,
@@ -461,24 +474,31 @@ class BiremeSheetsRepo:
                 self._log_audit(actor_user_id, f"LEAVE_{decision.upper()}", "leave_requests", request_id, {}, {"status": decision}, "Leave decision recorded")
                 return
 
-    def submit_rest_day_request(self, actor_user_id: str, employee_id: str, start_date: str, end_date: str, days: int) -> str:
-        bal = self.get_rest_day_balance(employee_id)
-        if days <= 0 or bal - days < 0:
-            raise ValueError(f"Rest days cannot go negative. Current balance: {bal}, requested: {days}.")
+    def submit_rest_day_request(
+        self, actor_user_id: str, employee_id: str, start_date: str, end_date: str, days: int
+    ) -> str:
+        emp_id = str(employee_id).strip()
+        days_int = int(days)
+        bal = self.get_rest_day_balance(emp_id)
+        if days_int <= 0 or bal - days_int < 0:
+            raise ValueError(f"Rest days cannot go negative. Current balance: {bal}, requested: {days_int}.")
         req_id = f"RST-{uuid.uuid4().hex[:6].upper()}"
         ws = self._ws("rest_day_requests")
         headers = [h.strip() for h in ws.row_values(1)]
-        emp = next((e for e in self.list_employees(include_inactive=True) if e.get("employee_id") == employee_id), {})
+        emp = next(
+            (e for e in self.list_employees(include_inactive=True) if str(e.get("employee_id", "")).strip() == emp_id),
+            {},
+        )
         row_map = {
             "request_id": req_id,
             "rest_id": req_id,
-            "employee_id": employee_id,
+            "employee_id": emp_id,
             "employee_name": emp.get("full_name", ""),
             "start_date": start_date,
             "rest_date": start_date,
             "end_date": end_date,
-            "days": int(days),
-            "days_taken": int(days),
+            "days": days_int,
+            "days_taken": days_int,
             "status": "pending",
             "notes": "",
             "decided_by": "",
@@ -487,7 +507,9 @@ class BiremeSheetsRepo:
             "created_at": self._now_iso(),
         }
         ws.append_row([row_map.get(h, "") for h in headers], value_input_option="USER_ENTERED")
-        self._log_audit(actor_user_id, "SUBMIT_REST_DAYS", "rest_day_requests", req_id, {}, {"days": days}, "Rest day request submitted")
+        self._log_audit(
+            actor_user_id, "SUBMIT_REST_DAYS", "rest_day_requests", req_id, {}, {"days": days_int}, "Rest day request submitted"
+        )
         return req_id
 
     def decide_rest_day_request(self, actor_user_id: str, request_id: str, decision: str) -> None:

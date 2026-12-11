@@ -121,13 +121,24 @@ def _calc_leave_balance(emp: dict, leave_ledger: list[dict]) -> float:
     return round(accrued + deltas, 2)
 
 
-def _calc_rest_balance(emp_id: str, rest_ledger: list[dict]) -> int:
-    total = sum(
+def _calc_rest_balance(emp: dict, rest_ledger: list[dict]) -> int:
+    emp_id = str(emp.get("employee_id", "")).strip()
+    start_dt = _parse_date(emp.get("start_date"), date.today())
+    today = date.today()
+
+    sundays = 0
+    if start_dt <= today:
+        days_to_first_sunday = (6 - start_dt.weekday()) % 7
+        first_sunday = start_dt + timedelta(days=days_to_first_sunday)
+        if first_sunday <= today:
+            sundays = ((today - first_sunday).days // 7) + 1
+
+    deltas = sum(
         (_safe_float(r.get("days_delta") if "days_delta" in r else r.get("amount"), 0.0) or 0.0)
         for r in rest_ledger
-        if str(r.get("employee_id", "")).strip() == str(emp_id).strip()
+        if str(r.get("employee_id", "")).strip() == emp_id
     )
-    return int(round(total))
+    return int(round(sundays + deltas))
 
 
 def _sanitize_payroll_for_pdf(row: dict, emp: dict) -> dict:
@@ -247,6 +258,147 @@ def require_login(repo: BiremeSheetsRepo, active_users: list[dict]) -> dict:
     st.stop()
 
 
+def _render_employee_self_service(
+    repo: BiremeSheetsRepo,
+    user: dict,
+    emp: dict,
+    leave_ledger: list[dict],
+    rest_ledger: list[dict],
+    leave_reqs: list[dict],
+    payroll_rows: list[dict],
+    prefix: str = "emp",
+) -> None:
+    t1, t2, t3 = st.tabs(["My Leave", "My Rest Days", "My Payslip"])
+
+    with t1:
+        bal = _calc_leave_balance(emp, leave_ledger)
+        st.metric("Annual Leave Balance", f"{bal:.2f} days")
+
+        st.markdown("#### Request Leave")
+        l_type = st.selectbox("Leave Type", ["annual", "sick"], key=f"{prefix}_lv_type")
+
+        def _sync_leave_days() -> None:
+            s_val = st.session_state.get(f"{prefix}_lv_start")
+            e_val = st.session_state.get(f"{prefix}_lv_end")
+            if isinstance(s_val, date) and isinstance(e_val, date) and e_val >= s_val:
+                st.session_state[f"{prefix}_lv_days_input"] = float((e_val - s_val).days + 1)
+
+        if f"{prefix}_lv_days_input" not in st.session_state:
+            st.session_state[f"{prefix}_lv_days_input"] = 4.0
+
+        c_d1, c_d2 = st.columns(2)
+        s_date = c_d1.date_input("Start Date", value=date(2026, 12, 16), key=f"{prefix}_lv_start", on_change=_sync_leave_days)
+        e_date = c_d2.date_input("End Date", value=date(2026, 12, 19), key=f"{prefix}_lv_end", on_change=_sync_leave_days)
+
+        days = st.number_input("Days (Auto-calculated from dates)", min_value=0.5, step=0.5, key=f"{prefix}_lv_days_input")
+        att_url = st.text_input("Sick Note Link / Reference (Optional)", key=f"{prefix}_lv_att")
+        if st.button("Request Leave", type="primary", key=f"{prefix}_lv_submit"):
+            if e_date < s_date:
+                st.error("End date cannot be earlier than start date.")
+            else:
+                req_id = repo.submit_leave_request(
+                    user["user_id"], emp["employee_id"], l_type, s_date.isoformat(), e_date.isoformat(), float(days), att_url
+                )
+                _invalidate_cache()
+                st.success(f"Submitted {req_id}")
+                st.rerun()
+
+        st.markdown("#### My Leave Status & Notifications")
+        my_leaves = [r for r in leave_reqs if str(r.get("employee_id", "")).strip() == str(emp["employee_id"]).strip()]
+        if my_leaves:
+            for lr in reversed(my_leaves[-10:]):
+                status = str(lr.get("status", "PENDING")).upper()
+                req_code = lr.get("leave_id") or lr.get("request_id")
+                start_lbl = _fmt_date(lr.get("start_date"))
+                end_lbl = _fmt_date(lr.get("end_date"))
+                raw_days = lr.get("days_requested") if lr.get("days_requested") not in (None, "") else lr.get("days")
+                days_lbl = f"{_safe_float(raw_days, 0.0) or 0.0:g}d" if raw_days not in (None, "") else "days unrecorded"
+                if status == "APPROVED":
+                    msg = f"Leave for **{start_lbl} to {end_lbl}** ({days_lbl}) was **approved**."
+                elif status == "DECLINED":
+                    msg = f"Leave for **{start_lbl} to {end_lbl}** ({days_lbl}) was **declined**."
+                else:
+                    msg = f"Leave for **{start_lbl} to {end_lbl}** ({days_lbl}) is **pending** approval."
+                st.write(f"- **{req_code}** ({lr.get('leave_type')}): {msg}")
+        else:
+            st.caption("No leave requests yet.")
+
+    with t2:
+        r_bal = _calc_rest_balance(emp, rest_ledger)
+        st.metric("Rest Days Balance", f"{r_bal} days")
+
+        st.markdown("#### Request Rest Days")
+        def _sync_rest_days() -> None:
+            s_val = st.session_state.get(f"{prefix}_rst_start")
+            e_val = st.session_state.get(f"{prefix}_rst_end")
+            if isinstance(s_val, date) and isinstance(e_val, date) and e_val >= s_val:
+                st.session_state[f"{prefix}_rst_days_input"] = int((e_val - s_val).days + 1)
+
+        if f"{prefix}_rst_days_input" not in st.session_state:
+            st.session_state[f"{prefix}_rst_days_input"] = 3
+
+        rc1, rc2 = st.columns(2)
+        rs_date = rc1.date_input("Start Date", value=date(2026, 12, 22), key=f"{prefix}_rst_start", on_change=_sync_rest_days)
+        re_date = rc2.date_input("End Date", value=date(2026, 12, 24), key=f"{prefix}_rst_end", on_change=_sync_rest_days)
+
+        r_days = st.number_input("Rest Days Requested (Auto-calculated from dates)", min_value=1, step=1, key=f"{prefix}_rst_days_input")
+        if st.button("Request Rest Days", type="primary", key=f"{prefix}_rst_submit"):
+            if re_date < rs_date:
+                st.error("End date cannot be earlier than start date.")
+            else:
+                try:
+                    req_id = repo.submit_rest_day_request(
+                        user["user_id"], emp["employee_id"], rs_date.isoformat(), re_date.isoformat(), int(r_days)
+                    )
+                    _invalidate_cache()
+                    st.success(f"Submitted {req_id}")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+
+    with t3:
+        p_rows = [
+            r for r in payroll_rows
+            if str(r.get("employee_id", "")).strip() == str(emp["employee_id"]).strip()
+        ]
+        if not p_rows:
+            st.info("No payslip records available yet.")
+        else:
+            latest_raw = p_rows[-1]
+            latest = _sanitize_payroll_for_pdf(latest_raw, emp)
+            period_label = str(latest.get("pay_period") or latest.get("month") or "Current")
+
+            st.markdown(f"#### Payslip Summary — {period_label}")
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Gross Pay (BWP)", f"{latest['payslip_gross']:,.2f}")
+            m2.metric("Deductions (BWP)", f"{latest['payslip_deductions']:,.2f}")
+            m3.metric("Net Pay (BWP)", f"{latest['payslip_net']:,.2f}")
+
+            breakdown = pd.DataFrame([
+                {"Line Item": "Basic Salary", "Amount (BWP)": latest["basic_salary"]},
+                {"Line Item": "Overtime Pay", "Amount (BWP)": latest["overtime_pay"]},
+                {"Line Item": "Trip Bonus", "Amount (BWP)": latest["trip_bonus"]},
+                {"Line Item": "Other Taxable Earnings", "Amount (BWP)": latest["other_taxable_earnings"]},
+                {"Line Item": "PAYE Tax", "Amount (BWP)": -latest["paye_tax"]},
+                {"Line Item": "Other Deductions", "Amount (BWP)": -latest["other_deductions"]},
+                {"Line Item": "Payslip Net Pay", "Amount (BWP)": latest["payslip_net"]},
+            ])
+            st.dataframe(breakdown, use_container_width=True, hide_index=True)
+
+            st.info(
+                f"Paid separately (outside payslip & PAYE): Food Allowance BWP {latest['food_allowance_internal']:,.2f} | "
+                f"Mobile Allowance BWP {latest['mobile_allowance_internal']:,.2f}"
+            )
+            pdf_bytes = generate_payslip_pdf(emp, latest, period_label, "27th of Month")
+            st.download_button(
+                "Download My Payslip PDF",
+                data=pdf_bytes,
+                file_name=f"my_payslip_{period_label}.pdf",
+                mime="application/pdf",
+                key=f"{prefix}_pdf_dl",
+            )
+
+
 def main():
     st.title("BIREME HR")
 
@@ -321,7 +473,7 @@ def main():
     # ADMIN / SUPER ADMIN VIEW
     if role in ("super_admin", "admin"):
         tabs = st.tabs([
-            "Dashboard", "Employees", "Leave", "Rest Days", "Payroll & Payslips", "Setup / Seed"
+            "Dashboard", "Employees", "Leave", "Rest Days", "Payroll & Payslips", "Setup / Seed", "My Self-Service"
         ])
 
         with tabs[0]:
@@ -389,6 +541,40 @@ def main():
                 bal_val = _calc_leave_balance(e, leave_ledger)
                 st.write(f"- **{e['full_name']}** ({e['employee_id']}): **{bal_val:.2f}** annual leave days")
 
+            st.markdown("#### Adjust Leave Balance (Opening Balance / Correction)")
+            if employees:
+                adj_labels = {f"{e['full_name']} ({e['employee_id']})": e for e in employees}
+                with st.form("adj_leave_form"):
+                    adj_sel = st.selectbox("Employee", list(adj_labels.keys()), key="adj_lv_emp")
+                    adj_emp = adj_labels[adj_sel]
+                    current_calc = _calc_leave_balance(adj_emp, leave_ledger)
+                    target_bal = st.number_input(
+                        "Target Annual Leave Balance (days)",
+                        min_value=-30.0,
+                        step=0.25,
+                        value=float(current_calc),
+                    )
+                    adj_reason = st.text_input("Reason", value="Opening / HR balance adjustment")
+                    adj_submit = st.form_submit_button("Apply Balance Adjustment")
+                if adj_submit:
+                    delta = round(float(target_bal) - current_calc, 2)
+                    if delta == 0.0:
+                        st.info("Balance is already at that value.")
+                    else:
+                        ledger_ws = repo._ws("leave_ledger")
+                        ledger_id = f"LL-{os.urandom(3).hex().upper()}"
+                        ledger_ws.append_row([
+                            ledger_id,
+                            adj_emp["employee_id"],
+                            date.today().isoformat(),
+                            delta,
+                            adj_reason.strip() or "HR balance adjustment",
+                            user["user_id"],
+                        ])
+                        _invalidate_cache()
+                        st.success(f"Adjusted {adj_emp['full_name']} by {delta:+.2f} days ({ledger_id}).")
+                        st.rerun()
+
             pending_leave = [r for r in leave_reqs if str(r.get("status", "")).lower() == "pending"]
             if not pending_leave:
                 st.info("No pending leave requests.")
@@ -412,9 +598,9 @@ def main():
                     st.rerun()
 
         with tabs[3]:
-            st.subheader("Rest Days (No Negative Balance)")
+            st.subheader("Rest Days (Accrues +1 Every Sunday From Start Date)")
             for e in employees:
-                r_bal_val = _calc_rest_balance(e["employee_id"], rest_ledger)
+                r_bal_val = _calc_rest_balance(e, rest_ledger)
                 st.write(f"- **{e['full_name']}** ({e['employee_id']}): **{r_bal_val}** rest days")
 
             pending_rest = [r for r in rest_reqs if str(r.get("status", "")).lower() == "pending"]
@@ -503,7 +689,7 @@ def main():
                     emp_user.get("mobile_number", sel_emp.get("mobile_number", "")),
                     sel_emp["full_name"],
                     _calc_leave_balance(sel_emp, leave_ledger),
-                    _calc_rest_balance(sel_emp["employee_id"], rest_ledger),
+                    _calc_rest_balance(sel_emp, rest_ledger),
                     food_all,
                     f"Payroll updated for {month_str}",
                 )
@@ -515,6 +701,27 @@ def main():
                 msg = repo.initialize_and_seed()
                 _invalidate_cache()
                 st.success(msg)
+
+        with tabs[6]:
+            st.subheader("My Self-Service")
+            self_emp = next(
+                (e for e in snap["employees"] if str(e.get("user_id", "")).strip() == str(user.get("user_id", "")).strip()),
+                None,
+            )
+            if not self_emp:
+                self_emp = next(
+                    (e for e in snap["employees"] if str(e.get("mobile_number", "")).strip() == str(user.get("mobile_number", "")).strip()),
+                    None,
+                )
+            if not self_emp:
+                st.info(
+                    f"Add a row in the **employees** tab with `user_id` = `{user.get('user_id')}` "
+                    f"and `mobile_number` = `{user.get('mobile_number')}` to enable leave, rest days, and payslips for this account."
+                )
+            else:
+                _render_employee_self_service(
+                    repo, user, self_emp, leave_ledger, rest_ledger, leave_reqs, payroll_rows, prefix="admin_self"
+                )
 
     # EMPLOYEE VIEW
     else:
@@ -531,137 +738,9 @@ def main():
             st.error("Employee profile not linked. Sign in as Admin/Super Admin and enrol this employee first.")
             return
 
-        t1, t2, t3 = st.tabs(["My Leave", "My Rest Days", "My Payslip"])
-
-        with t1:
-            bal = _calc_leave_balance(emp, leave_ledger)
-            st.metric("Annual Leave Balance", f"{bal:.2f} days")
-
-            st.markdown("#### Request Leave")
-            l_type = st.selectbox("Leave Type", ["annual", "sick"])
-            c_d1, c_d2 = st.columns(2)
-            s_date = c_d1.date_input("Start Date", value=date(2026, 12, 16), key="lv_start")
-            e_date = c_d2.date_input("End Date", value=date(2026, 12, 19), key="lv_end")
-
-            calc_days = float(max(1, (e_date - s_date).days + 1)) if e_date >= s_date else 0.5
-            lv_range_sig = (s_date, e_date)
-            if st.session_state.get("lv_range_sig") != lv_range_sig:
-                st.session_state["lv_range_sig"] = lv_range_sig
-                st.session_state["lv_days_input"] = calc_days
-
-            days = st.number_input(
-                "Days (Auto-calculated from dates)",
-                min_value=0.5,
-                step=0.5,
-                key="lv_days_input",
-            )
-            att_url = st.text_input("Sick Note Link / Reference (Optional)")
-            if st.button("Request Leave", type="primary"):
-                if e_date < s_date:
-                    st.error("End date cannot be earlier than start date.")
-                else:
-                    req_id = repo.submit_leave_request(
-                        user["user_id"], emp["employee_id"], l_type, s_date.isoformat(), e_date.isoformat(), days, att_url
-                    )
-                    _invalidate_cache()
-                    st.success(f"Submitted {req_id}")
-                    st.rerun()
-
-            st.markdown("#### My Leave Status & Notifications")
-            my_leaves = [r for r in leave_reqs if str(r.get("employee_id", "")).strip() == str(emp["employee_id"]).strip()]
-            if my_leaves:
-                for lr in reversed(my_leaves[-10:]):
-                    status = str(lr.get("status", "PENDING")).upper()
-                    req_code = lr.get("leave_id") or lr.get("request_id")
-                    start_lbl = _fmt_date(lr.get("start_date"))
-                    end_lbl = _fmt_date(lr.get("end_date"))
-                    raw_days = lr.get("days_requested") if lr.get("days_requested") not in (None, "") else lr.get("days")
-                    days_lbl = f"{_safe_float(raw_days, 0.0) or 0.0:g}d" if raw_days not in (None, "") else "days unrecorded"
-                    if status == "APPROVED":
-                        msg = f"Leave for **{start_lbl} to {end_lbl}** ({days_lbl}) was **approved**."
-                    elif status == "DECLINED":
-                        msg = f"Leave for **{start_lbl} to {end_lbl}** ({days_lbl}) was **declined**."
-                    else:
-                        msg = f"Leave for **{start_lbl} to {end_lbl}** ({days_lbl}) is **pending** approval."
-                    st.write(f"- **{req_code}** ({lr.get('leave_type')}): {msg}")
-            else:
-                st.caption("No leave requests yet.")
-
-        with t2:
-            r_bal = _calc_rest_balance(emp["employee_id"], rest_ledger)
-            st.metric("Rest Days Balance", f"{r_bal} days")
-
-            st.markdown("#### Request Rest Days")
-            rc1, rc2 = st.columns(2)
-            rs_date = rc1.date_input("Start Date", value=date(2026, 12, 22), key="rst_start")
-            re_date = rc2.date_input("End Date", value=date(2026, 12, 24), key="rst_end")
-
-            calc_r_days = int(max(1, (re_date - rs_date).days + 1)) if re_date >= rs_date else 1
-            rst_range_sig = (rs_date, re_date)
-            if st.session_state.get("rst_range_sig") != rst_range_sig:
-                st.session_state["rst_range_sig"] = rst_range_sig
-                st.session_state["rst_days_input"] = calc_r_days
-
-            r_days = st.number_input(
-                "Rest Days Requested (Auto-calculated from dates)",
-                min_value=1,
-                step=1,
-                key="rst_days_input",
-            )
-            if st.button("Request Rest Days", type="primary"):
-                if re_date < rs_date:
-                    st.error("End date cannot be earlier than start date.")
-                else:
-                    try:
-                        req_id = repo.submit_rest_day_request(
-                            user["user_id"], emp["employee_id"], rs_date.isoformat(), re_date.isoformat(), int(r_days)
-                        )
-                        _invalidate_cache()
-                        st.success(f"Submitted {req_id}")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(str(exc))
-
-        with t3:
-            p_rows = [
-                r for r in payroll_rows
-                if str(r.get("employee_id", "")).strip() == str(emp["employee_id"]).strip()
-            ]
-            if not p_rows:
-                st.info("No payslip records available yet.")
-            else:
-                latest_raw = p_rows[-1]
-                latest = _sanitize_payroll_for_pdf(latest_raw, emp)
-                period_label = str(latest.get("pay_period") or latest.get("month") or "Current")
-
-                st.markdown(f"#### Payslip Summary — {period_label}")
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Gross Pay (BWP)", f"{latest['payslip_gross']:,.2f}")
-                m2.metric("Deductions (BWP)", f"{latest['payslip_deductions']:,.2f}")
-                m3.metric("Net Pay (BWP)", f"{latest['payslip_net']:,.2f}")
-
-                breakdown = pd.DataFrame([
-                    {"Line Item": "Basic Salary", "Amount (BWP)": latest["basic_salary"]},
-                    {"Line Item": "Overtime Pay", "Amount (BWP)": latest["overtime_pay"]},
-                    {"Line Item": "Trip Bonus", "Amount (BWP)": latest["trip_bonus"]},
-                    {"Line Item": "Other Taxable Earnings", "Amount (BWP)": latest["other_taxable_earnings"]},
-                    {"Line Item": "PAYE Tax", "Amount (BWP)": -latest["paye_tax"]},
-                    {"Line Item": "Other Deductions", "Amount (BWP)": -latest["other_deductions"]},
-                    {"Line Item": "Payslip Net Pay", "Amount (BWP)": latest["payslip_net"]},
-                ])
-                st.dataframe(breakdown, use_container_width=True, hide_index=True)
-
-                st.info(
-                    f"Paid separately (outside payslip & PAYE): Food Allowance BWP {latest['food_allowance_internal']:,.2f} | "
-                    f"Mobile Allowance BWP {latest['mobile_allowance_internal']:,.2f}"
-                )
-                pdf_bytes = generate_payslip_pdf(emp, latest, period_label, "27th of Month")
-                st.download_button(
-                    "Download My Payslip PDF",
-                    data=pdf_bytes,
-                    file_name=f"my_payslip_{period_label}.pdf",
-                    mime="application/pdf",
-                )
+        _render_employee_self_service(
+            repo, user, emp, leave_ledger, rest_ledger, leave_reqs, payroll_rows, prefix="emp"
+        )
 
 
 if __name__ == "__main__":
